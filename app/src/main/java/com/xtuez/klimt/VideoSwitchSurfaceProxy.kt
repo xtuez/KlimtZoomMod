@@ -74,15 +74,10 @@ object VideoSwitchSurfaceProxy {
         #version 300 es
         in vec4 aPosition;
         in vec2 aTexCoord;
-        uniform float uRotate180;
         out vec2 vTexCoord;
         void main() {
             gl_Position = aPosition;
-            vec2 tc = aTexCoord;
-            if (uRotate180 > 0.5) {
-                tc = vec2(1.0 - tc.x, 1.0 - tc.y);
-            }
-            vTexCoord = tc;
+            vTexCoord = aTexCoord;
         }
     """.trimIndent()
 
@@ -93,11 +88,13 @@ object VideoSwitchSurfaceProxy {
         uniform sampler2D uTexY;
         uniform sampler2D uTexU;
         uniform sampler2D uTexV;
+        uniform float uRotate180;
         out vec4 fragColor;
         void main() {
-            float y = texture(uTexY, vTexCoord).r;
-            float u = texture(uTexU, vTexCoord).r - 0.5;
-            float v = texture(uTexV, vTexCoord).r - 0.5;
+            vec2 tc = (uRotate180 > 0.5) ? vec2(1.0 - vTexCoord.x, 1.0 - vTexCoord.y) : vTexCoord;
+            float y = texture(uTexY, tc).r;
+            float u = texture(uTexU, tc).r - 0.5;
+            float v = texture(uTexV, tc).r - 0.5;
             float r = clamp(y + 1.402 * v, 0.0, 1.0);
             float g = clamp(y - 0.344136 * u - 0.714136 * v, 0.0, 1.0);
             float b = clamp(y + 1.772 * u, 0.0, 1.0);
@@ -253,7 +250,7 @@ object VideoSwitchSurfaceProxy {
         boundRealSurface = realSurface
         pushedFrames = 0
         lastLoggedRotate = rotate180
-        Log.e(TAG, "GLProxy(Full) ready: ${videoWidth}x${videoHeight}, rotate180=$rotate180")
+        Log.e(TAG, "GLProxy(Full) ready: ${videoWidth}x${videoHeight}, rotate180=$rotate180, uLoc=$uRotate180Loc")
         return true
     }
 

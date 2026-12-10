@@ -217,7 +217,84 @@ class MainHook : IXposedHookLoadPackage {
             // 4. Lacak kamera awal & atur status rotate180 saat switch
             var isNormalVideoMode = false
             var initialRecordIsFront = false
-            var initialRecordDegree = 0
+            var initialRecordIsPortrait = true
+            var activeVideoModRef: WeakReference<Any>? = null
+
+            // Tangkap orientasi pasti yang dikunci ke file MP4 (default 0 = Landscape, 90/270 = Portrait)
+            try {
+                XposedBridge.hookAllConstructors(
+                    android.media.MediaMuxer::class.java,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            initialRecordIsPortrait = false
+                            android.util.Log.e("KlimtZoomMod", "Muxer created -> reset isPortrait=false")
+                        }
+                    }
+                )
+                XposedHelpers.findAndHookMethod(
+                    android.media.MediaMuxer::class.java,
+                    "setOrientationHint",
+                    Int::class.javaPrimitiveType,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val hint = param.args[0] as? Int ?: return
+                            initialRecordIsPortrait = (hint == 90 || hint == 270)
+                            android.util.Log.e("KlimtZoomMod", "Muxer hint=$hint -> isPortrait=$initialRecordIsPortrait")
+                        }
+                    }
+                )
+            } catch (_: Throwable) {
+            }
+
+            // Matikan flip/recordSwitch di level HAL khusus mode Video agar mtkcam tidak memutar frame secara acak
+            try {
+                XposedHelpers.findAndHookMethod(
+                    android.hardware.camera2.CaptureRequest.Builder::class.java,
+                    "set",
+                    android.hardware.camera2.CaptureRequest.Key::class.java,
+                    Any::class.java,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!isNormalVideoMode) return
+                            val key = param.args[0] as? android.hardware.camera2.CaptureRequest.Key<*> ?: return
+                            val name = key.name ?: return
+                            if (name == "xiaomi.flip.enabled" ||
+                                name == "com.mediatek.control.capture.flipmode" ||
+                                name == "com.xiaomi.camera.video.recordSwitch"
+                            ) {
+                                when (val raw = param.args[1]) {
+                                    is Boolean -> param.args[1] = false
+                                    is Byte -> param.args[1] = 0.toByte()
+                                    is Int -> param.args[1] = 0
+                                    is IntArray -> param.args[1] = IntArray(raw.size)
+                                    is ByteArray -> param.args[1] = ByteArray(raw.size)
+                                }
+                            }
+                        }
+                    }
+                )
+            } catch (_: Throwable) {
+            }
+
+            // Reset isNormalVideoMode saat keluar dari VideoModule (pindah ke Photo) agar mirror foto tetap normal
+            try {
+                val baseModuleClass = XposedHelpers.findClassIfExists("com.android.camera.module.BaseModule", classLoader)
+                if (baseModuleClass != null) {
+                    XposedHelpers.findAndHookMethod(
+                        baseModuleClass,
+                        "onPause",
+                        object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val modIdx = try { XposedHelpers.getIntField(param.thisObject, "mModuleIndex") } catch (_: Throwable) { -1 }
+                                if (modIdx == 162) {
+                                    isNormalVideoMode = false
+                                }
+                            }
+                        }
+                    )
+                }
+            } catch (_: Throwable) {
+            }
 
             val videoModuleClass = XposedHelpers.findClassIfExists("com.android.camera.module.VideoModule", classLoader)
             if (videoModuleClass != null) {
@@ -226,6 +303,7 @@ class MainHook : IXposedHookLoadPackage {
                     "onCameraOpened",
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
+                            activeVideoModRef = WeakReference(param.thisObject)
                             val modIdx = try { XposedHelpers.getIntField(param.thisObject, "mModuleIndex") } catch (_: Throwable) { 0 }
                             isNormalVideoMode = (modIdx == 162)
 
@@ -244,21 +322,15 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (!isRecording) {
                                 initialRecordIsFront = isFront
-                                initialRecordDegree = try {
-                                    val appState = XposedHelpers.getObjectField(param.thisObject, "mAppStateMgr")
-                                    XposedHelpers.getIntField(appState, "c")
-                                } catch (_: Throwable) {
-                                    0
-                                }
                                 VideoSwitchSurfaceProxy.rotate180 = false
                                 VideoSwitchSurfaceProxy.release()
+                                android.util.Log.e("KlimtZoomMod", "onCameraOpened[!rec]: initFront=$isFront, rot=false")
                             } else if (isNormalVideoMode) {
-                                val isPortrait = (initialRecordDegree == 0 || initialRecordDegree == 180)
-                                val needRotate = isPortrait && (isFront != initialRecordIsFront)
+                                val needRotate = initialRecordIsPortrait && (isFront != initialRecordIsFront)
                                 VideoSwitchSurfaceProxy.rotate180 = needRotate
                                 android.util.Log.e(
                                     "KlimtZoomMod",
-                                    "VideoSwitch state: needRotate=$needRotate (initFront=$initialRecordIsFront, nowFront=$isFront, deg=$initialRecordDegree)"
+                                    "VideoSwitch state: needRotate=$needRotate (initFront=$initialRecordIsFront, nowFront=$isFront, isPortrait=$initialRecordIsPortrait)"
                                 )
                             }
                         }
@@ -276,13 +348,8 @@ class MainHook : IXposedHookLoadPackage {
                             } catch (_: Throwable) {
                                 false
                             }
-                            initialRecordDegree = try {
-                                val appState = XposedHelpers.getObjectField(param.thisObject, "mAppStateMgr")
-                                XposedHelpers.getIntField(appState, "c")
-                            } catch (_: Throwable) {
-                                0
-                            }
                             VideoSwitchSurfaceProxy.rotate180 = false
+                            android.util.Log.e("KlimtZoomMod", "onStartRecorderSucceed: initFront=$initialRecordIsFront, rot=false")
                         }
                     }
                 )
@@ -294,9 +361,25 @@ class MainHook : IXposedHookLoadPackage {
                 val cleanupHook = object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         VideoSwitchSurfaceProxy.rotate180 = false
+                        android.util.Log.e("KlimtZoomMod", "Jr.w.stop(): rot=false")
                     }
                 }
                 XposedBridge.hookAllMethods(recorderClass, "stop", cleanupHook)
+
+                // Pastikan orientasi & kamera awal selalu refresh tepat saat mulai merekam
+                XposedBridge.hookAllMethods(recorderClass, "start", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val mod = activeVideoModRef?.get() ?: return
+                        initialRecordIsFront = try {
+                            val camMgr = XposedHelpers.getObjectField(mod, "mCameraManager")
+                            (XposedHelpers.callMethod(camMgr, "c0") as? Boolean) ?: initialRecordIsFront
+                        } catch (_: Throwable) {
+                            initialRecordIsFront
+                        }
+                        VideoSwitchSurfaceProxy.rotate180 = false
+                        android.util.Log.e("KlimtZoomMod", "Jr.w.start(): initFront=$initialRecordIsFront, rot=false")
+                    }
+                })
             }
 
             // 5. Sisipkan GLProxy Surface di RecorderController.m() sejak awal rekaman
