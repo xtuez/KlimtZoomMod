@@ -1,9 +1,15 @@
+<div align="center">
+
+**English** | [Bahasa Indonesia](README.id.md)
+
+</div>
+
 # KlimtZoomMod
 
-Modul Xposed/LSPosed untuk memodifikasi aplikasi kamera bawaan HyperOS (`com.android.camera`) pada **Xiaomi 15T Pro (`klimt`)**. Modul ini berfokus pada peningkatan kontrol zoom, animasi transisi lensa yang lebih halus, serta perbaikan bug orientasi dan freeze saat berpindah kamera depan/belakang di tengah perekaman video.
+An Xposed/LSPosed module designed to enhance the stock HyperOS Camera app (`com.android.camera`) on the **Xiaomi 15T Pro (`klimt`)**. This module focuses on expanding zoom controls, smoothing lens transitions, and fixing orientation and freezing bugs when switching between front and rear cameras during active video recording.
 
 > **Disclaimer**
-> Proyek ini dikembangkan secara independen untuk tujuan edukasi dan kustomisasi perangkat pribadi. **KlimtZoomMod tidak berafiliasi, tidak didukung, dan tidak memiliki kolaborasi resmi dalam bentuk apa pun dengan Xiaomi, POCO, maupun Redmi.** Semua merek dagang adalah milik masing-masing pemegang hak cipta.
+> This project is developed independently for educational purposes and personal device customization. **KlimtZoomMod is not affiliated with, endorsed by, or in any official collaboration with Xiaomi, POCO, or Redmi.** All trademarks belong to their respective owners.
 
 ---
 
@@ -16,39 +22,37 @@ Modul Xposed/LSPosed untuk memodifikasi aplikasi kamera bawaan HyperOS (`com.and
 
 ---
 
-## Fitur Utama
+## Key Features
 
 ### 1. Custom Zoom Presets & Video Zoom Unlock
-* Menambahkan preset tombol zoom tambahan langsung ke UI bawaan kamera (seperti `10x`, `15x`, hingga `25x`) tanpa overlay terpisah.
-* Mengunci preset zoom agar tidak ter-reset kembali ke bawaan (`0.6x`, `1x`, `2x`, `5x`) saat tombol rekam video ditekan.
-* Membuka batas maksimal zoom pada mode Video hingga `25x`.
+* Injects additional zoom preset buttons directly into the native camera UI (`10x`, `15x`, up to `25x`) without relying on external floating overlays.
+* Locks custom zoom presets so they do not revert to stock values (`0.6x`, `1x`, `2x`, `5x`) once video recording starts.
+* Unlocks maximum zoom in Video mode up to `25x`.
 
-### 2. Smooth Zoom Transition
-* Menginterpolasi perpindahan antar-lensa menggunakan `Choreographer` dan kurva *Cubic Bezier easing*.
-* Menghilangkan efek patah-patah (*jitter*), kilatan lompatan zoom (*zoom flash*) saat mengetuk preset tombol, serta membuat geseran slider zoom jauh lebih mulus.
+### 2. Smooth Zoom Transitions
+* Interpolates lens switching using `Choreographer` and *Cubic Bezier easing* curves.
+* Eliminates lens-switch jitter and abrupt zoom flashes when tapping preset buttons, while making manual zoom slider dragging significantly smoother.
 
-### 3. Seamless Video Camera Switching (Front ↔ Back)
-* Memperbaiki bug kamera macet (*freeze*) saat berpindah antara kamera belakang dan kamera depan di tengah perekaman video.
-* Menyisipkan *OpenGL ES 3.0 Surface Proxy* serta mengontrol vendor tag HAL MediaTek (`xiaomi.flip.enabled`, `com.mediatek.control.capture.flipmode`, `com.xiaomi.camera.video.recordSwitch`) agar hasil video tetap tegak dan tidak terbalik 180° baik dalam posisi **Portrait** maupun **Landscape**.
+### 3. Seamless Video Camera Switching (Front ↔ Rear)
+* Fixes camera freezing issues when switching between the rear and front cameras mid-recording.
+* Uses an *OpenGL ES 3.0 Surface Proxy* and locks MediaTek HAL vendor flip tags (`xiaomi.flip.enabled`, `com.mediatek.control.capture.flipmode`, `com.xiaomi.camera.video.recordSwitch`) to ensure recorded footage stays upright without 180° inversion in both **Portrait** and **Landscape** orientations.
 
 ### 4. In-App Mod Settings
-* Menyuntikkan menu pengaturan khusus modul langsung ke dalam halaman **Settings** aplikasi Kamera bawaan untuk memudahkan konfigurasi.
+* Injects a dedicated module settings menu directly inside the stock Camera **Settings** page for quick configuration.
 
 ---
 
 ## Screenshots
 
-| Menu Mod Settings | Custom Zoom Presets | Video Recording & Switch |
+| Mod Settings Menu | Custom Zoom Presets | Video Recording & Switch |
 | :---: | :---: | :---: |
 | <img src="screenshots/1.jpg" width="240" alt="Mod Settings" /> | <img src="screenshots/2.jpg" width="240" alt="Custom Zoom" /> | <img src="screenshots/3.jpg" width="240" alt="Video Switch" /> |
 
-*(Simpan hasil screenshot HP di folder `screenshots/` dengan nama `1.jpg`, `2.jpg`, dan `3.jpg` — ukuran otomatis menyesuaikan rasio asli layar `klimt` tanpa terpotong.)*
-
 ---
 
-## Cara Instalasi
+## Installation
 
-1. Unduh dan pasang file `KlimtZoomMod.apk` dari halaman **Releases**.
-2. Buka **LSPosed / Vector Manager** → masuk ke tab **Modules** → aktifkan **KlimtZoomMod**.
-3. Pastikan aplikasi **Camera (`com.android.camera`)** sudah tercentang pada daftar **Scope**.
-4. Lakukan **Force Stop** pada aplikasi Kamera (atau jalankan `adb shell am force-stop com.android.camera`), lalu buka kembali aplikasi Kamera.
+1. Download and install the latest `KlimtZoomMod.apk` from the **Releases** page.
+2. Open **LSPosed / Vector Manager** → go to **Modules** → enable **KlimtZoomMod**.
+3. Ensure **Camera (`com.android.camera`)** is checked in the module's **Scope** list.
+4. **Force Stop** the Camera app (or run `adb shell am force-stop com.android.camera`), then reopen it.
