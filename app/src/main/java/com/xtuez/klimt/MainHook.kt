@@ -288,17 +288,15 @@ class MainHook : IXposedHookLoadPackage {
                 )
             }
 
-            // 4b. Bersihkan GLProxy hanya setelah rekaman benar-benar berhenti
+            // 4b. Reset flag rotasi saat stop (jangan release ImageReader di sini agar sesi berikutnya tidak mati)
             val recorderClass = XposedHelpers.findClassIfExists("Jr.w", classLoader)
             if (recorderClass != null) {
                 val cleanupHook = object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         VideoSwitchSurfaceProxy.rotate180 = false
-                        VideoSwitchSurfaceProxy.release()
                     }
                 }
                 XposedBridge.hookAllMethods(recorderClass, "stop", cleanupHook)
-                XposedBridge.hookAllMethods(recorderClass, "release", cleanupHook)
             }
 
             // 5. Sisipkan GLProxy Surface di RecorderController.m() sejak awal rekaman

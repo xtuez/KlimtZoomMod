@@ -134,7 +134,8 @@ object VideoSwitchSurfaceProxy {
         handler.post {
             try {
                 val existingSurface = currentProxySurface
-                if (boundRealSurface === realSurface && existingSurface != null && existingSurface.isValid && eglSurface != EGL14.EGL_NO_SURFACE) {
+                val sameSize = (imageReader?.width == videoWidth && imageReader?.height == videoHeight)
+                if (boundRealSurface === realSurface && existingSurface != null && existingSurface.isValid && sameSize && eglSurface != EGL14.EGL_NO_SURFACE) {
                     result = existingSurface
                     Log.e(TAG, "GLProxy(Full) reused: ${videoWidth}x${videoHeight}, rotate180=$rotate180")
                 } else {
