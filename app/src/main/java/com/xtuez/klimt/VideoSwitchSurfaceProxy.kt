@@ -27,6 +27,9 @@ object VideoSwitchSurfaceProxy {
     private const val EGL_RECORDABLE_ANDROID = 0x3142
 
     @Volatile var rotate180: Boolean = false
+    @Volatile var isFrontCamera: Boolean = false
+    @Volatile var isPortrait: Boolean = true
+    @Volatile var frontMirrorEnabled: Boolean = true
     @Volatile private var videoWidth: Int = 1920
     @Volatile private var videoHeight: Int = 1080
     @Volatile private var pushedFrames: Int = 0
@@ -49,7 +52,8 @@ object VideoSwitchSurfaceProxy {
     private var program: Int = 0
     private var aPosLoc: Int = -1
     private var aTexLoc: Int = -1
-    private var uRotate180Loc: Int = -1
+    private var uFlipXLoc: Int = -1
+    private var uFlipYLoc: Int = -1
     private var uTexYLoc: Int = -1
     private var uTexULoc: Int = -1
     private var uTexVLoc: Int = -1
@@ -88,10 +92,13 @@ object VideoSwitchSurfaceProxy {
         uniform sampler2D uTexY;
         uniform sampler2D uTexU;
         uniform sampler2D uTexV;
-        uniform float uRotate180;
+        uniform float uFlipX;
+        uniform float uFlipY;
         out vec4 fragColor;
         void main() {
-            vec2 tc = (uRotate180 > 0.5) ? vec2(1.0 - vTexCoord.x, 1.0 - vTexCoord.y) : vTexCoord;
+            vec2 tc = vTexCoord;
+            if (uFlipX > 0.5) tc.x = 1.0 - tc.x;
+            if (uFlipY > 0.5) tc.y = 1.0 - tc.y;
             float y = texture(uTexY, tc).r;
             float u = texture(uTexU, tc).r - 0.5;
             float v = texture(uTexV, tc).r - 0.5;
@@ -216,7 +223,8 @@ object VideoSwitchSurfaceProxy {
 
         aPosLoc = GLES30.glGetAttribLocation(program, "aPosition")
         aTexLoc = GLES30.glGetAttribLocation(program, "aTexCoord")
-        uRotate180Loc = GLES30.glGetUniformLocation(program, "uRotate180")
+        uFlipXLoc = GLES30.glGetUniformLocation(program, "uFlipX")
+        uFlipYLoc = GLES30.glGetUniformLocation(program, "uFlipY")
         uTexYLoc = GLES30.glGetUniformLocation(program, "uTexY")
         uTexULoc = GLES30.glGetUniformLocation(program, "uTexU")
         uTexVLoc = GLES30.glGetUniformLocation(program, "uTexV")
@@ -250,7 +258,7 @@ object VideoSwitchSurfaceProxy {
         boundRealSurface = realSurface
         pushedFrames = 0
         lastLoggedRotate = rotate180
-        Log.e(TAG, "GLProxy(Full) ready: ${videoWidth}x${videoHeight}, rotate180=$rotate180, uLoc=$uRotate180Loc")
+        Log.e(TAG, "GLProxy(Full) ready: ${videoWidth}x${videoHeight}, rotate180=$rotate180, front=$isFrontCamera, mirror=$frontMirrorEnabled")
         return true
     }
 
@@ -338,13 +346,24 @@ object VideoSwitchSurfaceProxy {
             val vh = if (q[0] > 1) q[0] else videoHeight
 
             val rot = rotate180
+            val doMirror = isFrontCamera && frontMirrorEnabled
+            var flipX = rot
+            var flipY = rot
+            if (doMirror) {
+                if (isPortrait) {
+                    flipY = !flipY
+                } else {
+                    flipX = !flipX
+                }
+            }
             GLES30.glViewport(0, 0, vw, vh)
             GLES30.glUseProgram(program)
 
             GLES30.glUniform1i(uTexYLoc, 0)
             GLES30.glUniform1i(uTexULoc, 1)
             GLES30.glUniform1i(uTexVLoc, 2)
-            GLES30.glUniform1f(uRotate180Loc, if (rot) 1.0f else 0.0f)
+            GLES30.glUniform1f(uFlipXLoc, if (flipX) 1.0f else 0.0f)
+            GLES30.glUniform1f(uFlipYLoc, if (flipY) 1.0f else 0.0f)
 
             GLES30.glEnableVertexAttribArray(aPosLoc)
             GLES30.glVertexAttribPointer(aPosLoc, 2, GLES30.GL_FLOAT, false, 0, vertexBuf)

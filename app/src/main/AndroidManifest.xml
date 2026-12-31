@@ -24,17 +24,21 @@
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
-        <meta-data
-            android:name="xposedsharedprefs"
-            android:value="true" />
-
+        <!-- Headless LSPosed module: semua pengaturan ada di tab Mod dalam Kamera -->
+        <provider
+            android:name=".KsuBridgeProvider"
+            android:authorities="com.xtuez.klimt.ksu_bridge"
+            android:exported="true" />
         <activity
-            android:name=".MainActivity"
+            android:name=".KsuBridgeActivity"
             android:exported="true"
-            android:theme="@style/Theme.Material3.Dark.NoActionBar">
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
+                <action android:name="com.xtuez.klimt.ACTION_KSU_FLASH" />
+                <action android:name="com.xtuez.klimt.ACTION_KSU_REBOOT" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
     </application>

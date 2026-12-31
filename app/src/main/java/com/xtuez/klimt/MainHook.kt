@@ -1,4 +1,4 @@
-package com.xtuez.klimt
+﻿package com.xtuez.klimt
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
@@ -40,6 +40,74 @@ class MainHook : IXposedHookLoadPackage {
     private var bezierX2: Float = 0.36f
     private var bezierY2: Float = 1.00f
     private var enabledPresets: List<Float> = listOf(0.6f, 1f, 2f, 5f, 10f, 15f)
+    @Volatile private var frontMirrorEnabled: Boolean = true
+    @Volatile private var isProMode: Boolean = false
+    @Volatile private var verticalZoomMode: Int = 1
+    @Volatile private var verticalZoomSens: Int = 1
+    @Volatile private var hideNativeBar: Boolean = false
+    @Volatile private var isCloneSliding: Boolean = false
+    private var nativeToggleViewRef: WeakReference<View>? = null
+    private var cameraActivityRef: WeakReference<android.app.Activity>? = null
+    @Volatile private var nativeRequestedVisibility: Int = View.VISIBLE
+    @Volatile private var didForceHideNativeBar: Boolean = false
+    @Volatile private var isInternalVisSet: Boolean = false
+
+    private fun setNativeBarVisibilityInternal(bar: View, vis: Int) {
+        isInternalVisSet = true
+        try {
+            bar.visibility = vis
+        } finally {
+            isInternalVisSet = false
+        }
+    }
+
+    private fun syncNativeBarVisibility() {
+        mainHandler.post {
+            var nativeBar = nativeToggleViewRef?.get()
+            if (nativeBar == null) {
+                nativeBar = findNativeToggleView(cameraActivityRef?.get()?.window?.decorView)
+                if (nativeBar != null) nativeToggleViewRef = WeakReference(nativeBar)
+            }
+            val bar = nativeBar ?: return@post
+            VerticalZoomOverlay.reparentToNativeLayer(bar)
+            val forceHide = hideNativeBar && VerticalZoomOverlay.isOverlaySupportedNow()
+            bar.animate().cancel()
+            if (forceHide) {
+                if (bar.visibility != View.GONE) {
+                    didForceHideNativeBar = true
+                    bar.alpha = 0f
+                    setNativeBarVisibilityInternal(bar, View.INVISIBLE)
+                }
+            } else if (didForceHideNativeBar) {
+                didForceHideNativeBar = false
+                if (bar.visibility != View.GONE) {
+                    setNativeBarVisibilityInternal(bar, nativeRequestedVisibility)
+                    if (nativeRequestedVisibility == View.VISIBLE) {
+                        bar.alpha = if (isCloneSliding) 0f else 1f
+                    }
+                }
+            } else if (bar.visibility == View.VISIBLE) {
+                bar.alpha = if (isCloneSliding) 0f else 1f
+            }
+        }
+    }
+    private val nativeSlideResetRunnable = Runnable {
+        VerticalZoomOverlay.setNativeSliding(false)
+    }
+
+    private fun findNativeToggleView(root: View?): View? {
+        if (root == null) return null
+        val name = root.javaClass.name
+        if (name.contains("ZoomRatioToggleView")) return root
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findNativeToggleView(root.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+    private fun isProModule(mode: Int): Boolean = mode == 167 || mode == 180 || mode == 164 || mode == 227
 
     @Volatile private var activeZmRef: WeakReference<Any>? = null
 
@@ -53,6 +121,24 @@ class MainHook : IXposedHookLoadPackage {
     @Volatile private var btnTargetZoom: Float = 1.0f
     @Volatile private var btnStartTimeMs: Long = 0L
     @Volatile private var btnDurationMs: Long = 450L
+
+    private var lastHalZoomSendMs: Long = 0L
+    private var lastHalZoomSent: Float = -1f
+
+    private fun shouldSendHalZoom(z: Float, force: Boolean = false): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (force) {
+            lastHalZoomSendMs = now
+            lastHalZoomSent = z
+            return true
+        }
+        // 12ms: tidak pernah skip frame di layar 60Hz (16.67ms), tapi tetap menahan di 120Hz/144Hz
+        if ((now - lastHalZoomSendMs) < 12L) return false
+        if (lastHalZoomSent > 0f && abs(z - lastHalZoomSent) / lastHalZoomSent < 0.002f) return false
+        lastHalZoomSendMs = now
+        lastHalZoomSent = z
+        return true
+    }
 
     private val buttonFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -71,9 +157,12 @@ class MainHook : IXposedHookLoadPackage {
             val logEnd = ln(btnTargetZoom.coerceAtLeast(0.1f))
             val z = exp(logStart + (logEnd - logStart) * eased)
 
-            applyZoomInternal(zm, z, 2)
+            if (t < 1f && shouldSendHalZoom(z)) {
+                applyZoomInternal(zm, z, 2)
+            }
 
             if (t >= 1f) {
+                shouldSendHalZoom(btnTargetZoom, force = true)
                 applyZoomInternal(zm, btnTargetZoom, 2)
                 isInternalSet = true
                 try {
@@ -82,6 +171,7 @@ class MainHook : IXposedHookLoadPackage {
                 } finally {
                     isInternalSet = false
                 }
+                isButtonUiLocked = false
                 isOurAnimRunning = false
             } else {
                 Choreographer.getInstance().postFrameCallback(this)
@@ -90,34 +180,83 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     // State smooth chase loop untuk slider / pinch
+    @Volatile private var isVideoRecording: Boolean = false
     @Volatile private var isSliderChasing: Boolean = false
     @Volatile private var sliderTargetZoom: Float = 1.0f
     @Volatile private var sliderCurrentZoom: Float = 1.0f
     @Volatile private var sliderAction: Int = 2
+    private var lastSliderFrameNanos: Long = 0L
+
+    private fun computeSafeRecDurationMs(startZoom: Float, targetZoom: Float, recNow: Boolean): Long {
+        var dur = (smoothnessMs * 2L).coerceIn(300L, 3000L)
+        val crossesTele = (startZoom < 5.0f && targetZoom >= 5.0f) || (startZoom >= 5.0f && targetZoom < 5.0f)
+        if (crossesTele) {
+            val gyro = VerticalZoomOverlay.currentGyroSpeed
+            if (gyro > 0.25f) {
+                // Tambah waktu pre-warm/sync OIS saat sedang panning/tilting (maks +45%)
+                val extraFactor = 1.0f + ((gyro - 0.25f) * 0.35f).coerceIn(0f, 0.45f)
+                dur = (dur * extraFactor).toLong().coerceIn(350L, 3500L)
+            }
+        }
+        return dur
+    }
 
     private val sliderFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isSliderChasing) return
+            if (!isSliderChasing) {
+                lastSliderFrameNanos = 0L
+                return
+            }
             val zm = activeZmRef?.get()
             if (zm == null) {
                 isSliderChasing = false
+                lastSliderFrameNanos = 0L
                 return
             }
 
-            val diff = abs(sliderTargetZoom - sliderCurrentZoom)
-            if (diff <= 0.002f) {
+            val logCurr = ln(sliderCurrentZoom.coerceAtLeast(0.1f))
+            val logTarg = ln(sliderTargetZoom.coerceAtLeast(0.1f))
+            val logDiff = logTarg - logCurr
+            if (abs(logDiff) <= 0.004f) {
                 sliderCurrentZoom = sliderTargetZoom
                 isSliderChasing = false
+                lastSliderFrameNanos = 0L
+                shouldSendHalZoom(sliderCurrentZoom, force = true)
                 applyZoomInternal(zm, sliderCurrentZoom, sliderAction)
                 return
             }
 
-            val alpha = (32f / smoothnessMs.toFloat()).coerceIn(0.04f, 0.35f)
-            val logCurr = ln(sliderCurrentZoom.coerceAtLeast(0.1f))
-            val logTarg = ln(sliderTargetZoom.coerceAtLeast(0.1f))
-            sliderCurrentZoom = exp(logCurr + (logTarg - logCurr) * alpha)
+            val dtSec = if (lastSliderFrameNanos > 0L) {
+                ((frameTimeNanos - lastSliderFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            } else {
+                0.016f
+            }
+            lastSliderFrameNanos = frameTimeNanos
 
-            applyZoomInternal(zm, sliderCurrentZoom, sliderAction)
+            // Respons slider berbasis waktu (frame-rate independent) agar tidak tertinggal dari jari
+            val followRate = (3800f / smoothnessMs.toFloat()).coerceIn(4.5f, 16f)
+            val alpha = (1f - exp(-followRate * dtSec)).coerceIn(0.08f, 0.65f)
+            var logStep = logDiff * alpha
+
+            // Gyro-Aware Handover Brake: redam kecepatan zoom di ambang Main <-> Tele (4.4x..5.35x) saat panning/tilting
+            val inTeleHandoverZone = (sliderCurrentZoom in 4.4f..5.35f) ||
+                (sliderCurrentZoom < 5.0f && sliderTargetZoom >= 5.0f && sliderCurrentZoom >= 4.2f) ||
+                (sliderCurrentZoom >= 5.0f && sliderTargetZoom < 5.0f && sliderCurrentZoom <= 5.6f)
+            if (inTeleHandoverZone) {
+                val gyro = VerticalZoomOverlay.currentGyroSpeed
+                if (gyro > 0.25f) {
+                    val damp = (1.0f - ((gyro - 0.25f) * 0.45f)).coerceIn(0.32f, 1.0f)
+                    logStep *= damp
+                    val maxStep = (0.022f * (dtSec / 0.016f)).coerceIn(0.012f, 0.045f)
+                    logStep = logStep.coerceIn(-maxStep, maxStep)
+                }
+            }
+
+            sliderCurrentZoom = exp(logCurr + logStep)
+
+            if (shouldSendHalZoom(sliderCurrentZoom)) {
+                applyZoomInternal(zm, sliderCurrentZoom, sliderAction)
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -156,6 +295,7 @@ class MainHook : IXposedHookLoadPackage {
         hookNativeZoomManager(lpparam.classLoader)
         hookCameraSettingsModTab(lpparam.classLoader)
         hookSwitchCameraInRecording(lpparam.classLoader)
+        hookVerticalZoomOverlay()
     }
 
     private fun hookSwitchCameraInRecording(classLoader: ClassLoader) {
@@ -227,6 +367,7 @@ class MainHook : IXposedHookLoadPackage {
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             initialRecordIsPortrait = false
+                            VideoSwitchSurfaceProxy.isPortrait = false
                             android.util.Log.e("KlimtZoomMod", "Muxer created -> reset isPortrait=false")
                         }
                     }
@@ -239,6 +380,7 @@ class MainHook : IXposedHookLoadPackage {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val hint = param.args[0] as? Int ?: return
                             initialRecordIsPortrait = (hint == 90 || hint == 270)
+                            VideoSwitchSurfaceProxy.isPortrait = initialRecordIsPortrait
                             android.util.Log.e("KlimtZoomMod", "Muxer hint=$hint -> isPortrait=$initialRecordIsPortrait")
                         }
                     }
@@ -305,6 +447,7 @@ class MainHook : IXposedHookLoadPackage {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             activeVideoModRef = WeakReference(param.thisObject)
                             val modIdx = try { XposedHelpers.getIntField(param.thisObject, "mModuleIndex") } catch (_: Throwable) { 0 }
+                            if (modIdx > 0) isProMode = isProModule(modIdx)
                             isNormalVideoMode = (modIdx == 162)
 
                             val isFront = try {
@@ -320,6 +463,9 @@ class MainHook : IXposedHookLoadPackage {
                                 false
                             }
 
+                            VideoSwitchSurfaceProxy.isFrontCamera = isFront
+                            VideoSwitchSurfaceProxy.frontMirrorEnabled = frontMirrorEnabled
+                            VerticalZoomOverlay.updateState(isProMode, isFront)
                             if (!isRecording) {
                                 initialRecordIsFront = isFront
                                 VideoSwitchSurfaceProxy.rotate180 = false
@@ -348,6 +494,9 @@ class MainHook : IXposedHookLoadPackage {
                             } catch (_: Throwable) {
                                 false
                             }
+                            isVideoRecording = true
+                            VideoSwitchSurfaceProxy.isFrontCamera = initialRecordIsFront
+                            VideoSwitchSurfaceProxy.frontMirrorEnabled = frontMirrorEnabled
                             VideoSwitchSurfaceProxy.rotate180 = false
                             android.util.Log.e("KlimtZoomMod", "onStartRecorderSucceed: initFront=$initialRecordIsFront, rot=false")
                         }
@@ -360,6 +509,7 @@ class MainHook : IXposedHookLoadPackage {
             if (recorderClass != null) {
                 val cleanupHook = object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        isVideoRecording = false
                         VideoSwitchSurfaceProxy.rotate180 = false
                         android.util.Log.e("KlimtZoomMod", "Jr.w.stop(): rot=false")
                     }
@@ -376,6 +526,8 @@ class MainHook : IXposedHookLoadPackage {
                         } catch (_: Throwable) {
                             initialRecordIsFront
                         }
+                        VideoSwitchSurfaceProxy.isFrontCamera = initialRecordIsFront
+                        VideoSwitchSurfaceProxy.frontMirrorEnabled = frontMirrorEnabled
                         VideoSwitchSurfaceProxy.rotate180 = false
                         android.util.Log.e("KlimtZoomMod", "Jr.w.start(): initFront=$initialRecordIsFront, rot=false")
                     }
@@ -502,6 +654,42 @@ class MainHook : IXposedHookLoadPackage {
                                     ?.putFloat("bezier_y2", y2)
                                     ?.putLong("last_updated", System.currentTimeMillis())
                                     ?.apply()
+                            },
+                            initialFrontMirror = frontMirrorEnabled,
+                            onFrontMirrorChanged = { enabled ->
+                                frontMirrorEnabled = enabled
+                                VideoSwitchSurfaceProxy.frontMirrorEnabled = enabled
+                                internalPrefs?.edit()
+                                    ?.putBoolean("front_mirror", enabled)
+                                    ?.putLong("last_updated", System.currentTimeMillis())
+                                    ?.apply()
+                            },
+                            initialVerticalZoomMode = verticalZoomMode,
+                            onVerticalZoomModeChanged = { mode ->
+                                verticalZoomMode = mode
+                                VerticalZoomOverlay.updateMode(mode)
+                                internalPrefs?.edit()
+                                    ?.putInt("vertical_zoom_mode", mode)
+                                    ?.putLong("last_updated", System.currentTimeMillis())
+                                    ?.apply()
+                            },
+                            initialVerticalSens = verticalZoomSens,
+                            onVerticalSensChanged = { sens ->
+                                verticalZoomSens = sens
+                                VerticalZoomOverlay.updateSensitivity(sens)
+                                internalPrefs?.edit()
+                                    ?.putInt("vertical_zoom_sens", sens)
+                                    ?.putLong("last_updated", System.currentTimeMillis())
+                                    ?.apply()
+                            },
+                            initialHideNativeBar = hideNativeBar,
+                            onHideNativeBarChanged = { hidden ->
+                                hideNativeBar = hidden
+                                internalPrefs?.edit()
+                                    ?.putBoolean("hide_native_bar", hidden)
+                                    ?.putLong("last_updated", System.currentTimeMillis())
+                                    ?.apply()
+                                syncNativeBarVisibility()
                             }
                         )
                     }
@@ -646,7 +834,7 @@ class MainHook : IXposedHookLoadPackage {
                             XposedHelpers.callMethod(fragObj, "qt", 0, isRec)
                             isButtonUiLocked = true
 
-                            val targetDuration = (smoothnessMs * 2L).coerceIn(300L, 3000L)
+                            val targetDuration = computeSafeRecDurationMs(startZoom, targetZoom, isVideoRecording || isRec)
                             val logStart = ln(startZoom)
                             val logEnd = ln(targetZoom)
 
@@ -661,9 +849,11 @@ class MainHook : IXposedHookLoadPackage {
                             anim.addUpdateListener { a ->
                                 val fraction = a.animatedValue as Float
                                 val z = exp(logStart + (logEnd - logStart) * fraction)
+                                if (!shouldSendHalZoom(z, force = (fraction >= 0.999f))) return@addUpdateListener
                                 isInternalSet = true
                                 try {
                                     XposedHelpers.callStaticMethod(fragClass, "pt", z, 2)
+                                    VerticalZoomOverlay.updateActiveZoom(z)
                                 } finally {
                                     isInternalSet = false
                                 }
@@ -791,7 +981,7 @@ class MainHook : IXposedHookLoadPackage {
                             isOurAnimRunning = true
                             Choreographer.getInstance().removeFrameCallback(sliderFrameCallback)
 
-                            val targetDuration = (smoothnessMs * 2L).coerceIn(300L, 3000L)
+                            val targetDuration = computeSafeRecDurationMs(startZoom, targetZoom, isVideoRecording)
                             val logStart = ln(startZoom)
                             val logEnd = ln(targetZoom)
 
@@ -805,6 +995,7 @@ class MainHook : IXposedHookLoadPackage {
                             anim.addUpdateListener { a ->
                                 val fraction = a.animatedValue as Float
                                 val z = exp(logStart + (logEnd - logStart) * fraction)
+                                if (!shouldSendHalZoom(z, force = (fraction >= 0.999f))) return@addUpdateListener
                                 applyZoomInternal(zm, z, 4)
                             }
                             anim.addListener(object : AnimatorListenerAdapter() {
@@ -897,7 +1088,7 @@ class MainHook : IXposedHookLoadPackage {
         } catch (_: Throwable) {
             (view as? TextView)?.text?.toString()
         }
-        return text?.replace("×", "")?.replace("x", "", ignoreCase = true)?.trim()?.toFloatOrNull()
+        return text?.replace("Ã—", "")?.replace("x", "", ignoreCase = true)?.trim()?.toFloatOrNull()
     }
 
     private fun hookStockZoomButtons(classLoader: ClassLoader) {
@@ -913,9 +1104,12 @@ class MainHook : IXposedHookLoadPackage {
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             // param.args[1] di j.V() adalah isRecording, bukan isFront
-                            val original = param.result as? FloatArray ?: return
-                            if (original.size <= 1) return
-                            if ((original.maxOrNull() ?: 0f) <= 2.5f) return
+                            val mode = param.args[0] as? Int ?: -1
+                            if (mode > 0) isProMode = isProModule(mode)
+                            val original = param.result as? FloatArray
+                            val isFrontArr = (original != null && (original.maxOrNull() ?: 0f) <= 2.5f)
+                            VerticalZoomOverlay.updateState(isProMode, VideoSwitchSurfaceProxy.isFrontCamera || isFrontArr)
+                            if (isProMode || original == null || original.size <= 1 || isFrontArr) return
 
                             reloadPrefs()
                             val minAllowed = original.minOrNull() ?: 0.6f
@@ -939,6 +1133,9 @@ class MainHook : IXposedHookLoadPackage {
                     Boolean::class.javaPrimitiveType,
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            val mode = param.args[0] as? Int ?: -1
+                            if (mode > 0) isProMode = isProModule(mode)
+                            if (isProMode) return
                             val original = param.result as? FloatArray ?: return
                             if (original.size <= 1) return
                             if ((original.maxOrNull() ?: 0f) <= 2.5f) return
@@ -964,8 +1161,12 @@ class MainHook : IXposedHookLoadPackage {
                     Int::class.javaPrimitiveType,
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            val mode = param.args[0] as? Int ?: -1
+                            if (mode > 0) isProMode = isProModule(mode)
+                            if (isProMode) return
                             val original = param.result as? FloatArray ?: return
                             if (original.size <= 1) return
+                            if ((original.maxOrNull() ?: 0f) <= 2.5f) return
 
                             reloadPrefs()
                             val minAllowed = original.minOrNull() ?: 0.6f
@@ -994,6 +1195,11 @@ class MainHook : IXposedHookLoadPackage {
             if (toggleViewClass != null) {
                 val replaceArrayHook = object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        (param.thisObject as? View)?.let {
+                            nativeToggleViewRef = WeakReference(it)
+                            syncNativeBarVisibility()
+                        }
+                        if (isProMode) return
                         val original = param.args.firstOrNull() as? FloatArray ?: return
                         if (original.size <= 1) return
                         if ((original.maxOrNull() ?: 0f) <= 2.5f) return
@@ -1012,6 +1218,33 @@ class MainHook : IXposedHookLoadPackage {
                 }
                 XposedBridge.hookAllMethods(toggleViewClass, "setZoomArray", replaceArrayHook)
                 XposedBridge.hookAllMethods(toggleViewClass, "g", replaceArrayHook)
+            }
+            val visHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    (param.thisObject as? View)?.let { nativeToggleViewRef = WeakReference(it) }
+                    if (isInternalVisSet) return
+                    val reqVis = param.args[0] as? Int ?: return
+                    nativeRequestedVisibility = reqVis
+                    if (reqVis == View.VISIBLE && hideNativeBar && VerticalZoomOverlay.isOverlaySupportedNow()) {
+                        didForceHideNativeBar = true
+                        param.args[0] = View.INVISIBLE
+                    }
+                }
+            }
+            for (clsName in listOf(
+                "com.android.camera.ui.zoom.ZoomRatioToggleView",
+                "com.xiaomi.camera.features.zoom.ui.view.toggle.ZoomRatioToggleView"
+            )) {
+                try {
+                    val cls = XposedHelpers.findClassIfExists(clsName, classLoader) ?: continue
+                    XposedHelpers.findAndHookMethod(
+                        cls,
+                        "setVisibility",
+                        Int::class.javaPrimitiveType,
+                        visHook
+                    )
+                } catch (_: Throwable) {
+                }
             }
         } catch (t: Throwable) {
             XposedBridge.log("KlimtZoomMod: Hook ZoomRatioToggleView array failed -> ${t.message}")
@@ -1050,10 +1283,13 @@ class MainHook : IXposedHookLoadPackage {
                                 }
                             }
 
+                            if (isProMode) return
                             val origArray = arrayField?.get(configObj) as? FloatArray ?: return
                             if (origArray.size <= 1) return
+                            if ((origArray.maxOrNull() ?: 0f) <= 2.5f) return
 
                             val origRange = rangeField?.get(configObj) as? Range<Float>
+                            if (origRange != null && origRange.upper <= 2.5f) return
                             val lower = origRange?.lower ?: (origArray.minOrNull() ?: 0.6f)
                             if (origRange != null) {
                                 rangeField?.set(configObj, expandRangeIfRear(origRange))
@@ -1131,9 +1367,8 @@ class MainHook : IXposedHookLoadPackage {
                     } catch (_: Throwable) {
                         false
                     }
+                    VerticalZoomOverlay.updateState(isProMode, isFront)
                     if (isFront) return
-
-                    reloadPrefs()
                     val has1x = enabledPresets.any { abs(it - 1.0f) < 0.05f }
                     if (!has1x) {
                         val fallbackDefault = enabledPresets.filter { it >= 1.0f }.minOrNull()
@@ -1190,6 +1425,10 @@ class MainHook : IXposedHookLoadPackage {
                 Int::class.javaPrimitiveType,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!isInternalSet && !isCloneSliding) {
+                            mainHandler.removeCallbacks(nativeSlideResetRunnable)
+                            VerticalZoomOverlay.setNativeSliding(false)
+                        }
                         if (isOurAnimRunning && !isInternalSet) {
                             param.result = null
                         }
@@ -1246,6 +1485,11 @@ class MainHook : IXposedHookLoadPackage {
 
                         // Smooth chase loop untuk slider / pinch
                         if (targetZoom > 0f) {
+                            if (!isCloneSliding) {
+                                VerticalZoomOverlay.setNativeSliding(true)
+                                mainHandler.removeCallbacks(nativeSlideResetRunnable)
+                                mainHandler.postDelayed(nativeSlideResetRunnable, 1500L)
+                            }
                             reloadPrefs()
                             sliderTargetZoom = targetZoom
                             sliderAction = action
@@ -1295,8 +1539,9 @@ class MainHook : IXposedHookLoadPackage {
         btnAnimZmRef = WeakReference(zm)
         btnStartZoom = startZoom
         btnTargetZoom = clampedTarget
-        btnDurationMs = (smoothnessMs * 2L).coerceIn(300L, 3000L)
+        btnDurationMs = computeSafeRecDurationMs(startZoom, clampedTarget, isVideoRecording)
         btnStartTimeMs = SystemClock.uptimeMillis()
+        isButtonUiLocked = false
         isOurAnimRunning = true
 
         val trace = Throwable().stackTrace
@@ -1342,6 +1587,7 @@ class MainHook : IXposedHookLoadPackage {
         isInternalSet = true
         try {
             XposedHelpers.callMethod(zm, "F0", zoomRatio, action)
+            VerticalZoomOverlay.updateActiveZoom(zoomRatio)
         } catch (_: Throwable) {
         } finally {
             isInternalSet = false
@@ -1353,50 +1599,147 @@ class MainHook : IXposedHookLoadPackage {
         if (!force && (now - lastPrefsReloadMs) < 1000L) return
         lastPrefsReloadMs = now
 
-        val p = prefs
-        p?.reload()
-        val appUpdated = p?.getLong("last_updated", 0L) ?: 0L
+        val ip = internalPrefs ?: return
+        val map = ip.all
+        if (map.isEmpty()) return
 
-        val ip = internalPrefs
-        val camUpdated = ip?.getLong("last_updated", 0L) ?: 0L
-
-        // Pilih sumber yang paling baru diubah (tab Mod di Kamera vs app KlimtZoomMod)
-        if (ip != null && ip.all.isNotEmpty() && camUpdated >= appUpdated) {
-            val map = ip.all
-            smoothnessMs = ((map["smoothness_ms"] as? Number)?.toLong() ?: smoothnessMs).coerceIn(150L, 1500L)
-            val rawPresets = ip.getString("enabled_presets", null)
-            if (rawPresets != null) {
-                val parsed = rawPresets.split(",").mapNotNull { it.trim().toFloatOrNull() }.filter { it > 0f }
-                if (parsed.isNotEmpty()) enabledPresets = parsed
-            }
-            bezierX1 = ((map["bezier_x1"] as? Number)?.toFloat() ?: bezierX1).coerceIn(0f, 1f)
-            bezierY1 = ((map["bezier_y1"] as? Number)?.toFloat() ?: bezierY1).coerceIn(0f, 1f)
-            bezierX2 = ((map["bezier_x2"] as? Number)?.toFloat() ?: bezierX2).coerceIn(0f, 1f)
-            bezierY2 = ((map["bezier_y2"] as? Number)?.toFloat() ?: bezierY2).coerceIn(0f, 1f)
-            return
+        smoothnessMs = ((map["smoothness_ms"] as? Number)?.toLong() ?: smoothnessMs).coerceIn(150L, 1500L)
+        val rawPresets = ip.getString("enabled_presets", null)
+        if (rawPresets != null) {
+            val parsed = rawPresets.split(",").mapNotNull { it.trim().toFloatOrNull() }.filter { it > 0f }
+            if (parsed.isNotEmpty()) enabledPresets = parsed
         }
+        bezierX1 = ((map["bezier_x1"] as? Number)?.toFloat() ?: bezierX1).coerceIn(0f, 1f)
+        bezierY1 = ((map["bezier_y1"] as? Number)?.toFloat() ?: bezierY1).coerceIn(0f, 1f)
+        bezierX2 = ((map["bezier_x2"] as? Number)?.toFloat() ?: bezierX2).coerceIn(0f, 1f)
+        bezierY2 = ((map["bezier_y2"] as? Number)?.toFloat() ?: bezierY2).coerceIn(0f, 1f)
+        frontMirrorEnabled = ip.getBoolean("front_mirror", frontMirrorEnabled)
+        VideoSwitchSurfaceProxy.frontMirrorEnabled = frontMirrorEnabled
+        verticalZoomMode = ip.getInt("vertical_zoom_mode", verticalZoomMode).coerceIn(0, 3)
+        verticalZoomSens = ip.getInt("vertical_zoom_sens", verticalZoomSens).coerceIn(0, 2)
+        hideNativeBar = ip.getBoolean("hide_native_bar", hideNativeBar)
+        VerticalZoomOverlay.updateMode(verticalZoomMode)
+        VerticalZoomOverlay.updateSensitivity(verticalZoomSens)
+        VerticalZoomOverlay.updatePresets(enabledPresets)
+        syncNativeBarVisibility()
+    }
 
-        if (p == null) return
-        val map = p.all
-
-        val rawMs = map["smoothness_ms"]
-        smoothnessMs = when (rawMs) {
-            is Number -> rawMs.toLong()
-            is String -> rawMs.toLongOrNull() ?: 450L
-            else -> 450L
-        }.coerceIn(150L, 1500L)
-
-        val rawPresets = p.getString("enabled_presets", "0.6,1,2,5,10,15") ?: "0.6,1,2,5,10,15"
-        val parsed = rawPresets.split(",")
-            .mapNotNull { it.trim().removeSuffix("x").toFloatOrNull() }
-            .filter { it > 0f }
-        if (parsed.isNotEmpty()) {
-            enabledPresets = parsed
+    private fun hookVerticalZoomOverlay() {
+        try {
+            XposedHelpers.findAndHookMethod(
+                android.app.Activity::class.java,
+                "onResume",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? android.app.Activity ?: return
+                        if (act.javaClass.name != "com.android.camera.Camera") return
+                        cameraActivityRef = WeakReference(act)
+                        reloadPrefs(force = true)
+                        VerticalZoomOverlay.updateMode(verticalZoomMode)
+                        VerticalZoomOverlay.updateState(isProMode, VideoSwitchSurfaceProxy.isFrontCamera)
+                        VerticalZoomOverlay.attach(
+                            activity = act,
+                            initialPresets = enabledPresets,
+                            zoomClickCallback = { targetZoom ->
+                                val zm = activeZmRef?.get() ?: return@attach
+                                reloadPrefs(force = true)
+                                isSliderChasing = false
+                                lastButtonTriggerMs = SystemClock.uptimeMillis()
+                                animateNativeZoomTo(zm, targetZoom, "VerticalOverlay")
+                            },
+                            zoomSlideCallback = { liveZoom ->
+                                val zm = activeZmRef?.get() ?: return@attach
+                                reloadPrefs()
+                                isOurAnimRunning = false
+                                isButtonUiLocked = false
+                                if (!isSliderChasing) {
+                                    sliderCurrentZoom = try {
+                                        (XposedHelpers.callMethod(zm, "k1") as? Float)?.coerceAtLeast(0.1f) ?: liveZoom
+                                    } catch (_: Throwable) {
+                                        liveZoom
+                                    }
+                                    lastSliderFrameNanos = 0L
+                                }
+                                sliderTargetZoom = liveZoom
+                                sliderAction = 2
+                                if (!isSliderChasing) {
+                                    isSliderChasing = true
+                                    Choreographer.getInstance().removeFrameCallback(sliderFrameCallback)
+                                    Choreographer.getInstance().postFrameCallback(sliderFrameCallback)
+                                }
+                            },
+                            slideStateCallback = { sliding ->
+                                isCloneSliding = sliding
+                                mainHandler.post {
+                                    var nativeBar = nativeToggleViewRef?.get()
+                                    if (nativeBar == null) {
+                                        nativeBar = findNativeToggleView(act.window?.decorView)
+                                        if (nativeBar != null) nativeToggleViewRef = WeakReference(nativeBar)
+                                    }
+                                    nativeBar?.let { bar ->
+                                        bar.animate().cancel()
+                                        if (hideNativeBar && VerticalZoomOverlay.isOverlaySupportedNow()) {
+                                            didForceHideNativeBar = true
+                                            bar.alpha = 0f
+                                            setNativeBarVisibilityInternal(bar, View.INVISIBLE)
+                                        } else if (sliding) {
+                                            bar.animate().alpha(0f).setDuration(75L).start()
+                                        } else if (nativeRequestedVisibility == View.VISIBLE) {
+                                            setNativeBarVisibilityInternal(bar, View.VISIBLE)
+                                            bar.animate().alpha(1f).setDuration(120L).start()
+                                        }
+                                    }
+                                }
+                            },
+                            overlaySupportCallback = { _ ->
+                                syncNativeBarVisibility()
+                            }
+                        )
+                        mainHandler.postDelayed({ syncNativeBarVisibility() }, 300L)
+                        mainHandler.postDelayed({ syncNativeBarVisibility() }, 800L)
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                android.app.Activity::class.java,
+                "onPause",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? android.app.Activity ?: return
+                        if (act.javaClass.name == "com.android.camera.Camera") {
+                            VerticalZoomOverlay.onPause(act)
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                android.app.Activity::class.java,
+                "onDestroy",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? android.app.Activity ?: return
+                        if (act.javaClass.name == "com.android.camera.Camera") {
+                            VerticalZoomOverlay.onDestroy(act)
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                android.app.Activity::class.java,
+                "dispatchTouchEvent",
+                android.view.MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? android.app.Activity ?: return
+                        if (act.javaClass.name != "com.android.camera.Camera") return
+                        val ev = param.args[0] as? android.view.MotionEvent ?: return
+                        val dm = act.resources.displayMetrics
+                        VerticalZoomOverlay.onActivityTouch(ev, dm.widthPixels, dm.heightPixels)
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("KlimtZoomMod: Hook VerticalZoomOverlay failed -> ${t.message}")
         }
-
-        bezierX1 = ((map["bezier_x1"] as? Number)?.toFloat() ?: 0.22f).coerceIn(0f, 1f)
-        bezierY1 = ((map["bezier_y1"] as? Number)?.toFloat() ?: 1.00f).coerceIn(0f, 1f)
-        bezierX2 = ((map["bezier_x2"] as? Number)?.toFloat() ?: 0.36f).coerceIn(0f, 1f)
-        bezierY2 = ((map["bezier_y2"] as? Number)?.toFloat() ?: 1.00f).coerceIn(0f, 1f)
     }
 }
