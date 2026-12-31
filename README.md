@@ -48,7 +48,7 @@ An Xposed/LSPosed module designed to enhance the stock HyperOS Camera app (`com.
 
 | Mod Settings Menu | Custom Zoom Presets | Video Recording & Switch | Smart Side Zoom & KSU Flasher |
 | :---: | :---: | :---: | :---: |
-| <img src="screenshots/1.jpg" width="200" alt="Mod Settings" /> | <img src="screenshots/2.jpg" width="200" alt="Custom Zoom" /> | <img src="screenshots/3.jpg" width="200" alt="Video Switch" /> | <img src="screenshots/4.jpg" width="200" alt="Smart Side Zoom & KSU Flasher" /> |
+| <img src="screenshots/1.jpg?v=2" width="200" alt="Mod Settings" /> | <img src="screenshots/2.jpg?v=2" width="200" alt="Custom Zoom" /> | <img src="screenshots/3.jpg" width="200" alt="Video Switch" /> | <img src="screenshots/4.jpg" width="200" alt="Smart Side Zoom & KSU Flasher" /> |
 
 ---
 
@@ -59,4 +59,5 @@ An Xposed/LSPosed module designed to enhance the stock HyperOS Camera app (`com.
 3. Ensure **Camera (`com.android.camera`)** is checked in the module's **Scope** list.
 4. *(Optional)* Grant root access to **KlimtZoomMod** if you want to flash the bundled Camera HAL Fix directly from **Camera Settings → Mod**.
 5. **Force Stop** the Camera app (or run `adb shell am force-stop com.android.camera`), then reopen it.
+
 
